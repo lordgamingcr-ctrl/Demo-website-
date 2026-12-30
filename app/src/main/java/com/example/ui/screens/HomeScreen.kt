@@ -105,6 +105,7 @@ fun HomeScreen(
     onNavigateGallery: () -> Unit,
     onNavigateContact: () -> Unit,
     isAdmin: Boolean = false,
+    adminFooterLabel: String = "Admin Sign Up / Login",
     onNavigateAdmin: () -> Unit = {},
 ) {
     val context = LocalContext.current
@@ -527,20 +528,50 @@ fun HomeScreen(
                             Text("Contact Form", color = ForestGreen)
                         }
                     }
-                    if (isAdmin) {
-                        Button(
-                            onClick = onNavigateAdmin,
-                            modifier = Modifier.fillMaxWidth().height(48.dp).testTag("home_admin_button"),
-                            shape = RoundedCornerShape(14.dp),
-                            colors = ButtonDefaults.buttonColors(containerColor = DeepPine, contentColor = WarmCream),
-                        ) {
-                            Text("Open Owner Admin Dashboard")
-                        }
-                    }
                     Text(
-                        text = "© 2026 ${settings.propertyName} · Malviya Nagar, Dehradun – 248001",
+                        text = "Direct Desk · ${settings.phone} · ${settings.email}",
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+        }
+
+        // 9. App Footer (Admin Sign-Up / Login link lives exclusively here)
+        item {
+            Surface(
+                color = DeepPine,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 20.dp, vertical = 22.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                ) {
+                    Text(
+                        text = "© 2026 ${settings.propertyName}",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = WarmCream,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    Text(
+                        text = "${settings.address} · Near ${settings.landmark}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = SageTint,
+                    )
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        text = adminFooterLabel,
+                        style = MaterialTheme.typography.labelLarge,
+                        color = AntiqueBrass,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable(onClick = onNavigateAdmin)
+                            .padding(horizontal = 14.dp, vertical = 12.dp)
+                            .testTag("footer_admin_link"),
                     )
                 }
             }

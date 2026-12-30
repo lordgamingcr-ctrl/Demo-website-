@@ -25,6 +25,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Bed
 import androidx.compose.material.icons.filled.Collections
 import androidx.compose.material.icons.filled.Home
@@ -35,6 +36,7 @@ import androidx.compose.material.icons.outlined.Collections
 import androidx.compose.material.icons.outlined.Home
 import androidx.compose.material.icons.outlined.LocationOn
 import androidx.compose.material.icons.outlined.Person
+import androidx.compose.material3.ExtendedFloatingActionButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
@@ -64,15 +66,21 @@ import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
+import com.example.data.LocalAdminAuthStore
+import com.example.data.LocalArchiveAuthStore
 import com.example.data.LocalLiveInnStore
+import com.example.data.PlaceholderHotelAiRepository
 import com.example.data.RoomItem
 import com.example.data.SupabaseBookingClient
+import com.example.ui.screens.AdminAuthScreen
 import com.example.ui.screens.AdminScreen
 import com.example.ui.screens.ContactScreen
 import com.example.ui.screens.GalleryScreen
 import com.example.ui.screens.HomeScreen
+import com.example.ui.screens.HotelAiScreen
 import com.example.ui.screens.ProfileScreen
 import com.example.ui.screens.RoomsScreen
+import com.example.ui.theme.AntiqueBrass
 import com.example.ui.theme.DeepPine
 import com.example.ui.theme.ForestGreen
 import com.example.ui.theme.LiveInnStayTheme
@@ -86,6 +94,7 @@ private const val ROUTE_GALLERY = "gallery"
 private const val ROUTE_CONTACT = "contact"
 private const val ROUTE_PROFILE = "profile"
 private const val ROUTE_ADMIN = "admin"
+private const val ROUTE_AI = "hotel_ai"
 
 private data class NavDestination(
     val route: String,
@@ -124,9 +133,16 @@ private fun LiveInnApp() {
                 val app = checkNotNull(this[APPLICATION_KEY]) {
                     "APPLICATION_KEY missing from CreationExtras"
                 }
+                val store = LocalLiveInnStore(app.applicationContext)
                 LiveInnViewModel(
-                    store = LocalLiveInnStore(app.applicationContext),
+                    store = store,
                     supabaseClient = SupabaseBookingClient(app.applicationContext),
+                    adminAuthStore = LocalAdminAuthStore(app.applicationContext),
+                    archiveAuthStore = LocalArchiveAuthStore(app.applicationContext),
+                    aiRepository = PlaceholderHotelAiRepository(
+                        settingsProvider = { store.settings.value },
+                        roomsProvider = { store.rooms.value },
+                    ),
                 )
             }
         },
@@ -147,6 +163,14 @@ private fun LiveInnApp() {
     val isBusy by viewModel.isBusy.collectAsStateWithLifecycle()
     val isSyncingSupabase by viewModel.isSyncingSupabase.collectAsStateWithLifecycle()
     val supabaseSyncStatus by viewModel.supabaseSyncStatus.collectAsStateWithLifecycle()
+    val isAdminAccountCreated by viewModel.isAdminAccountCreated.collectAsStateWithLifecycle()
+    val isAdminLoggedIn by viewModel.isAdminLoggedIn.collectAsStateWithLifecycle()
+    val adminAuthError by viewModel.adminAuthError.collectAsStateWithLifecycle()
+    val isPreviousDataPasswordSet by viewModel.isPreviousDataPasswordSet.collectAsStateWithLifecycle()
+    val isPreviousDataUnlocked by viewModel.isPreviousDataUnlocked.collectAsStateWithLifecycle()
+    val previousDataAuthError by viewModel.previousDataAuthError.collectAsStateWithLifecycle()
+    val aiMessages by viewModel.aiMessages.collectAsStateWithLifecycle()
+    val isAiThinking by viewModel.isAiThinking.collectAsStateWithLifecycle()
     val lastCreatedBooking by viewModel.lastCreatedBooking.collectAsStateWithLifecycle()
     val searchQuery by viewModel.roomSearch.collectAsStateWithLifecycle()
     val roomTypeFilter by viewModel.roomTypeFilter.collectAsStateWithLifecycle()
@@ -169,7 +193,7 @@ private fun LiveInnApp() {
     val navController = rememberNavController()
     val navBackStackEntry by navController.currentBackStackEntryAsState()
     val currentRoute = navBackStackEntry?.destination?.route ?: ROUTE_HOME
-    val hideBottomBar = currentRoute == ROUTE_ADMIN
+    val hideBottomBar = currentRoute == ROUTE_ADMIN || currentRoute == ROUTE_AI
 
     fun navigateTab(route: String) {
         navController.navigate(route) {
@@ -185,6 +209,18 @@ private fun LiveInnApp() {
         Scaffold(
             contentWindowInsets = WindowInsets.safeDrawing,
             snackbarHost = { SnackbarHost(snackbarHostState) },
+            floatingActionButton = {
+                if (!hideBottomBar) {
+                    ExtendedFloatingActionButton(
+                        onClick = { navController.navigate(ROUTE_AI) },
+                        icon = { Icon(Icons.Filled.AutoAwesome, contentDescription = null) },
+                        text = { Text("Hotel AI") },
+                        containerColor = DeepPine,
+                        contentColor = AntiqueBrass,
+                        modifier = Modifier.padding(bottom = 2.dp),
+                    )
+                }
+            },
             bottomBar = {
                 AnimatedVisibility(
                     visible = !useRail && !hideBottomBar,
@@ -308,7 +344,12 @@ private fun LiveInnApp() {
                                 onNavigateRooms = { navigateTab(ROUTE_ROOMS) },
                                 onNavigateGallery = { navigateTab(ROUTE_GALLERY) },
                                 onNavigateContact = { navigateTab(ROUTE_CONTACT) },
-                                isAdmin = true,
+                                isAdmin = isAdminLoggedIn,
+                                adminFooterLabel = when {
+                                    isAdminLoggedIn -> "Open Admin Panel"
+                                    isAdminAccountCreated -> "Admin Login"
+                                    else -> "Admin Sign Up / Login"
+                                },
                                 onNavigateAdmin = { navController.navigate(ROUTE_ADMIN) },
                             )
                         }
@@ -353,7 +394,7 @@ private fun LiveInnApp() {
                             ProfileScreen(
                                 userProfile = userProfile,
                                 userEmail = userProfile.email,
-                                isAdmin = true,
+                                isAdmin = false,
                                 bookings = bookings,
                                 guestNotifications = guestNotifications,
                                 settings = settings,
@@ -362,61 +403,81 @@ private fun LiveInnApp() {
                                 onCancelBooking = viewModel::cancelBooking,
                                 onSubmitReview = viewModel::submitReview,
                                 onMarkGuestNotificationsRead = { viewModel.markNotificationsRead("guest") },
-                                onOpenAdmin = { navController.navigate(ROUTE_ADMIN) },
+                                onOpenAdmin = {},
                                 onSignOut = null,
                             )
                         }
-                        composable(ROUTE_ADMIN) {
-                            AdminScreen(
-                                bookings = bookings,
-                                rooms = rooms,
-                                availability = availability,
-                                users = customers,
-                                customerData = customerData,
-                                previousCustomersData = previousCustomersData,
-                                isPreviousDataPasswordSet = true,
-                                isPreviousDataUnlocked = true,
-                                previousDataAuthError = null,
-                                isBusy = isBusy,
-                                onRefreshPreviousDataLockStatus = {},
-                                onSetPreviousDataPassword = {},
-                                onUnlockPreviousData = {},
-                                onLockPreviousData = {},
-                                gallery = gallery,
-                                reviews = reviews,
-                                enquiries = enquiries,
-                                settings = settings,
-                                adminNotifications = adminNotifications,
-                                onMarkAdminNotificationsRead = { viewModel.markNotificationsRead("admin") },
-                                csvBuilder = viewModel.store::buildBookingsCsv,
-                                bookingsFileProvider = viewModel.store::getBookingsCsvFile,
-                                guestLogsCsvBuilder = viewModel.store::buildGuestLogsCsv,
-                                guestLogsFileProvider = viewModel.store::getGuestLogsCsvFile,
-                                customerDataCsvBuilder = viewModel.store::buildCustomerDataCsv,
-                                customerDataFileProvider = viewModel.store::getCustomerDataFile,
-                                previousDataCsvBuilder = viewModel.store::buildPreviousCustomersCsv,
-                                previousDataFileProvider = viewModel.store::getPreviousCustomersDataFile,
-                                onSeedDemo = viewModel::resetDemoCatalog,
-                                onSaveRoom = viewModel::saveRoom,
-                                onDeleteRoom = viewModel::deleteRoom,
-                                onUpdateBooking = { booking, status, payment, onDone ->
-                                    viewModel.adminUpdateBooking(booking, status, payment, onDone)
-                                },
-                                onRejectBooking = viewModel::rejectBooking,
-                                onCheckOutBooking = viewModel::checkOutBooking,
-                                onSetAvailability = viewModel::setRoomAvailability,
-                                onSaveGallery = viewModel::saveGalleryItem,
-                                onDeleteGallery = viewModel::deleteGalleryItem,
-                                onToggleReview = viewModel::toggleReviewApproval,
-                                onDeleteReview = viewModel::deleteReview,
-                                onUpdateEnquiryStatus = viewModel::updateEnquiryStatus,
-                                onSaveSettings = viewModel::saveSettings,
-                                onSignOut = null,
-                                isSyncingSupabase = isSyncingSupabase,
-                                supabaseSyncStatus = supabaseSyncStatus,
-                                onSyncSupabase = { viewModel.syncFromSupabase(silent = false) },
+                        composable(ROUTE_AI) {
+                            HotelAiScreen(
+                                messages = aiMessages,
+                                isThinking = isAiThinking,
+                                requiresFirebaseSetup = viewModel.aiRequiresFirebaseSetup,
+                                onSendMessage = viewModel::sendAiMessage,
                                 onBack = { navController.popBackStack() },
                             )
+                        }
+                        composable(ROUTE_ADMIN) {
+                            if (!isAdminLoggedIn) {
+                                AdminAuthScreen(
+                                    isAccountCreated = isAdminAccountCreated,
+                                    authError = adminAuthError,
+                                    onCreateSingleAdmin = viewModel::createSingleAdminAccount,
+                                    onLogin = viewModel::loginAdmin,
+                                    onClearError = viewModel::clearAdminAuthError,
+                                    onBack = { navController.popBackStack() },
+                                )
+                            } else {
+                                AdminScreen(
+                                    bookings = bookings,
+                                    rooms = rooms,
+                                    availability = availability,
+                                    users = customers,
+                                    customerData = customerData,
+                                    previousCustomersData = previousCustomersData,
+                                    isPreviousDataPasswordSet = isPreviousDataPasswordSet,
+                                    isPreviousDataUnlocked = isPreviousDataUnlocked,
+                                    previousDataAuthError = previousDataAuthError,
+                                    isBusy = isBusy,
+                                    onRefreshPreviousDataLockStatus = viewModel::refreshPreviousDataLockStatus,
+                                    onSetPreviousDataPassword = viewModel::setPreviousDataOneTimePassword,
+                                    onUnlockPreviousData = viewModel::unlockPreviousData,
+                                    onLockPreviousData = viewModel::lockPreviousData,
+                                    gallery = gallery,
+                                    reviews = reviews,
+                                    enquiries = enquiries,
+                                    settings = settings,
+                                    adminNotifications = adminNotifications,
+                                    onMarkAdminNotificationsRead = { viewModel.markNotificationsRead("admin") },
+                                    csvBuilder = viewModel.store::buildBookingsCsv,
+                                    bookingsFileProvider = viewModel.store::getBookingsCsvFile,
+                                    guestLogsCsvBuilder = viewModel.store::buildGuestLogsCsv,
+                                    guestLogsFileProvider = viewModel.store::getGuestLogsCsvFile,
+                                    customerDataCsvBuilder = viewModel.store::buildCustomerDataCsv,
+                                    customerDataFileProvider = viewModel.store::getCustomerDataFile,
+                                    previousDataCsvBuilder = viewModel.store::buildPreviousCustomersCsv,
+                                    previousDataFileProvider = viewModel.store::getPreviousCustomersDataFile,
+                                    onSeedDemo = viewModel::resetDemoCatalog,
+                                    onSaveRoom = viewModel::saveRoom,
+                                    onDeleteRoom = viewModel::deleteRoom,
+                                    onUpdateBooking = { booking, status, payment, onDone ->
+                                        viewModel.adminUpdateBooking(booking, status, payment, onDone)
+                                    },
+                                    onRejectBooking = viewModel::rejectBooking,
+                                    onCheckOutBooking = viewModel::checkOutBooking,
+                                    onSetAvailability = viewModel::setRoomAvailability,
+                                    onSaveGallery = viewModel::saveGalleryItem,
+                                    onDeleteGallery = viewModel::deleteGalleryItem,
+                                    onToggleReview = viewModel::toggleReviewApproval,
+                                    onDeleteReview = viewModel::deleteReview,
+                                    onUpdateEnquiryStatus = viewModel::updateEnquiryStatus,
+                                    onSaveSettings = viewModel::saveSettings,
+                                    onSignOut = viewModel::logoutAdmin,
+                                    isSyncingSupabase = isSyncingSupabase,
+                                    supabaseSyncStatus = supabaseSyncStatus,
+                                    onSyncSupabase = { viewModel.syncFromSupabase(silent = false) },
+                                    onBack = { navController.popBackStack() },
+                                )
+                            }
                         }
                     }
                 }

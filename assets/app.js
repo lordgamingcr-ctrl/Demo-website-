@@ -19,8 +19,13 @@
   var KEYS = {
     bookings: 'liveinn_web_bookings_v1',
     enquiries: 'liveinn_web_enquiries_v1',
-    blocked: 'liveinn_web_blocked_v1'
+    blocked: 'liveinn_web_blocked_v1',
+    adminSlot: 'liveinn_admin_slot_v1',
+    adminSession: 'liveinn_admin_session_v1',
+    prevDataOtp: 'liveinn_prev_data_otp_v1'
   };
+  var ONE_YEAR_MS = 365 * 24 * 60 * 60 * 1000;
+  var adminPollTimer = null;
 
   var ROOMS = [
     {
@@ -85,8 +90,212 @@
     remoteEnquiries: [],
     remoteSyncing: false,
     remoteSyncError: null,
-    remoteLastSyncedAt: null
+    remoteLastSyncedAt: null,
+    adminAuthError: null,
+    prevDataUnlocked: false,
+    prevDataError: null,
+    prevDataFilter: 'All',
+    aiMessages: [
+      {
+        fromUser: false,
+        placeholder: true,
+        text: 'Welcome to Live Inn Stay B&B! Ask about room prices, check-in timings, our location near Indresh Hospital, or how to book.'
+      }
+    ]
   };
+
+  function toBase64(bytes) {
+    var bin = '';
+    for (var i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+    return btoa(bin);
+  }
+
+  function randomSaltB64() {
+    var salt = new Uint8Array(16);
+    if (window.crypto && window.crypto.getRandomValues) {
+      window.crypto.getRandomValues(salt);
+    } else {
+      for (var i = 0; i < 16; i++) salt[i] = Math.floor(Math.random() * 256);
+    }
+    return toBase64(salt);
+  }
+
+  function hashPassword(saltB64, password) {
+    var input = saltB64 + ':' + String(password);
+    if (window.crypto && window.crypto.subtle && window.TextEncoder) {
+      return window.crypto.subtle.digest('SHA-256', new TextEncoder().encode(input)).then(function (buf) {
+        return toBase64(new Uint8Array(buf));
+      });
+    }
+    // Fallback deterministic non-plaintext digest if subtle crypto unavailable (e.g. file://)
+    var h = 2166136261;
+    for (var i = 0; i < input.length; i++) {
+      h ^= input.charCodeAt(i);
+      h = Math.imul(h, 16777619);
+    }
+    return Promise.resolve('fnv_' + (h >>> 0).toString(16));
+  }
+
+  function getAdminSlot() {
+    var slot = readJson(KEYS.adminSlot, null);
+    return (slot && slot.email && slot.salt && slot.hash) ? slot : null;
+  }
+
+  function isAdminLoggedIn() {
+    try {
+      return sessionStorage.getItem(KEYS.adminSession) === 'active' && Boolean(getAdminSlot());
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function setAdminSession(active) {
+    try {
+      if (active) sessionStorage.setItem(KEYS.adminSession, 'active');
+      else sessionStorage.removeItem(KEYS.adminSession);
+    } catch (_) {}
+    updateFooterAdminLabel();
+  }
+
+  function getPrevDataOtpRecord() {
+    var rec = readJson(KEYS.prevDataOtp, null);
+    return (rec && rec.salt && rec.hash) ? rec : null;
+  }
+
+  function updateFooterAdminLabel() {
+    var el = document.getElementById('footer-admin-link');
+    if (!el) return;
+    if (isAdminLoggedIn()) el.textContent = 'Open Admin Panel';
+    else if (getAdminSlot()) el.textContent = 'Admin Login';
+    else el.textContent = 'Admin Sign Up / Login';
+  }
+
+  function startAdminRealtimePolling() {
+    stopAdminRealtimePolling();
+    adminPollTimer = setInterval(function () {
+      if (ui.route === 'admin' && isAdminLoggedIn()) {
+        syncAdminSupabaseData(true);
+      }
+    }, 10000);
+  }
+
+  function stopAdminRealtimePolling() {
+    if (adminPollTimer) {
+      clearInterval(adminPollTimer);
+      adminPollTimer = null;
+    }
+  }
+
+  function getPreviousCustomersRecords() {
+    var cutoff = Date.now() - ONE_YEAR_MS;
+    var all = getMergedAdminBookings();
+    return all.filter(function (b) {
+      var st = String(b.bookingStatus || '').toLowerCase();
+      var pay = String(b.paymentStatus || '').toLowerCase();
+      var isOutcome = (st === 'rejected' || st === 'cancelled' || st === 'completed' || pay === 'verified');
+      var ts = b.createdAt || Date.now();
+      return isOutcome && ts >= cutoff;
+    }).map(function (b) {
+      var st = String(b.bookingStatus || '').toLowerCase();
+      var outcome = (st === 'rejected' || st === 'cancelled')
+        ? 'Rejected'
+        : (st === 'completed' ? 'Verified & Checked Out' : 'Verified');
+      return Object.assign({}, b, { outcome: outcome });
+    });
+  }
+
+  function exportPreviousCustomersCsv() {
+    var rows = [['Booking Code', 'Guest Name', 'Email', 'Phone', 'Room', 'Check-In', 'Check-Out', 'Nights', 'Total INR', 'Outcome', 'Payment Status']];
+    getPreviousCustomersRecords().forEach(function (r) {
+      rows.push([r.bookingCode, r.guestName, r.guestEmail, r.guestPhone, r.roomName, r.checkIn, r.checkOut, r.nights, r.totalAmount, r.outcome, r.paymentStatus]);
+    });
+    var csv = rows.map(function (r) {
+      return r.map(function (c) { return '"' + String(c == null ? '' : c).replace(/"/g, '""') + '"'; }).join(',');
+    }).join('\n');
+    var blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+    var url = URL.createObjectURL(blob);
+    var a = document.createElement('a');
+    a.href = url;
+    a.download = 'previous customers data.csv';
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+  }
+
+  function answerHotelAi(prompt) {
+    var q = String(prompt || '').toLowerCase();
+    if (/price|rate|cost|tariff|room|suite|deluxe/.test(q)) {
+      return 'Here are our listed rooms at ' + SETTINGS.propertyName + ':\n' +
+        ROOMS.map(function (r) {
+          return '• ' + r.name + ' (' + r.type + '): ' + formatInr(r.price) + '/night, up to ' + r.capacity + ' guests';
+        }).join('\n') +
+        '\n\nFor live confirmation, please call or WhatsApp ' + SETTINGS.phone + '.';
+    }
+    if (/location|address|map|where|landmark|hospital|dehradun/.test(q)) {
+      return SETTINGS.propertyName + ' is located at:\n' + SETTINGS.address + '\nLandmark: ' + SETTINGS.landmark +
+        '\n\nOpen Contact for the Google Maps link.';
+    }
+    if (/check-in|checkin|check in|check-out|checkout|check out|time|timing/.test(q)) {
+      return 'Standard timings:\n• Check-in: ' + SETTINGS.checkInTime + '\n• Check-out: ' + SETTINGS.checkOutTime +
+        '\n\nEarly check-in or late check-out can be requested on ' + SETTINGS.phone + '.';
+    }
+    if (/book|reserve|booking|cancel|payment|pay/.test(q)) {
+      return 'Open the Rooms page to choose dates and submit a booking request. Our host confirms availability via call or WhatsApp at ' + SETTINGS.phone + '.';
+    }
+    if (/contact|phone|call|whatsapp|email/.test(q)) {
+      return 'Direct Desk:\n• Phone / WhatsApp: ' + SETTINGS.phone + '\n• Email: ' + SETTINGS.email;
+    }
+    return 'Welcome to ' + SETTINGS.propertyName + '! Ask about room prices, check-in timings, our location near ' + SETTINGS.landmark + ', or how to book. Direct Phone / WhatsApp: ' + SETTINGS.phone + '.';
+  }
+
+  function openHotelAiModal() {
+    var root = document.getElementById('modal-root');
+    if (!root) return;
+    var chips = ['Room prices', 'Check-in & out', 'Location & landmark', 'How to book', 'Contact phone'];
+    root.innerHTML = '<div class="modal-backdrop" id="modal-bg"><div class="modal-panel" role="dialog" aria-modal="true" aria-labelledby="ai-modal-title">' +
+      '<div class="modal-head"><h3 id="ai-modal-title">Hotel AI Concierge</h3><button type="button" class="icon-close" id="modal-close" aria-label="Close">×</button></div>' +
+      '<div class="ai-notice"><strong>Notice:</strong> Live Gemini AI requires Firebase setup. This concierge currently returns clearly labeled sample responses based on our listed property details.</div>' +
+      '<div class="ai-chat-list" id="ai-chat-list">' +
+        ui.aiMessages.map(function (m) {
+          return '<div class="ai-msg ' + (m.fromUser ? 'ai-msg-user' : 'ai-msg-bot') + '">' +
+            (m.placeholder && !m.fromUser ? '<span class="ai-sample-tag">SAMPLE RESPONSE · REQUIRES FIREBASE</span>' : '') +
+            esc(m.text) +
+          '</div>';
+        }).join('') +
+      '</div>' +
+      '<div class="row" style="gap:6px;margin-bottom:10px;">' +
+        chips.map(function (c) { return '<button type="button" class="chip" data-ai-chip="' + esc(c) + '">' + esc(c) + '</button>'; }).join('') +
+      '</div>' +
+      '<form id="ai-chat-form" class="row" style="flex-wrap:nowrap;">' +
+        '<input id="ai-chat-input" type="text" placeholder="Ask about rooms, rates, directions..." style="flex:1;min-height:44px;padding:10px 12px;border-radius:12px;border:1px solid var(--border);" required />' +
+        '<button type="submit" class="btn btn-primary">Send</button>' +
+      '</form>' +
+    '</div></div>';
+
+    var listEl = document.getElementById('ai-chat-list');
+    if (listEl) listEl.scrollTop = listEl.scrollHeight;
+    document.getElementById('modal-close').addEventListener('click', closeModal);
+    document.getElementById('modal-bg').addEventListener('click', function (e) { if (e.target.id === 'modal-bg') closeModal(); });
+
+    function sendAi(text) {
+      var clean = String(text || '').trim();
+      if (!clean) return;
+      ui.aiMessages.push({ fromUser: true, placeholder: false, text: clean });
+      ui.aiMessages.push({ fromUser: false, placeholder: true, text: answerHotelAi(clean) });
+      openHotelAiModal();
+    }
+
+    document.getElementById('ai-chat-form').addEventListener('submit', function (e) {
+      e.preventDefault();
+      sendAi(document.getElementById('ai-chat-input').value);
+    });
+    document.querySelectorAll('[data-ai-chip]').forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        sendAi(btn.getAttribute('data-ai-chip'));
+      });
+    });
+  }
 
   function esc(val) {
     return String(val == null ? '' : val)
@@ -527,7 +736,6 @@
             '<p class="muted">View recent booking requests made in this browser and print receipts.</p>' +
           '</div>' +
           '<div class="row">' +
-            '<a href="#admin" class="btn btn-dark btn-sm" data-nav="admin">Admin Panel</a>' +
             '<a href="#rooms" class="btn btn-primary btn-sm" data-nav="rooms">New Booking</a>' +
           '</div>' +
         '</div>' +
@@ -566,9 +774,42 @@
     '</div></section>';
   }
 
+  function renderAdminAuthCard() {
+    var slot = getAdminSlot();
+    var isSetup = !slot;
+    return '<section class="section"><div class="container">' +
+      '<div class="auth-card stack" style="text-align:center;">' +
+        '<div class="lock-icon-circle" aria-hidden="true">' + (isSetup ? 'A' : '🔒') + '</div>' +
+        '<span class="pill ' + (isSetup ? 'pill-info' : 'pill-warn') + '" style="margin:0 auto;">' +
+          (isSetup ? '1 of 1 Admin Slot Available' : 'Admin Slot Filled · Login Only') +
+        '</span>' +
+        '<h2>' + (isSetup ? 'Create Single Admin Account' : 'Owner Admin Login') + '</h2>' +
+        '<p class="muted">' +
+          (isSetup
+            ? 'This is the single admin slot for Live Inn Stay B&amp;B. Once you create your account, sign-up is permanently locked and nobody else can create an admin account.'
+            : 'The single admin slot is already filled. Sign-up is permanently disabled. Please log in with your admin email and password.') +
+        '</p>' +
+        '<form id="' + (isSetup ? 'admin-setup-form' : 'admin-login-form') + '" class="stack" style="text-align:left;" novalidate>' +
+          (isSetup ? '<div class="field"><label for="adm-name">Full Name</label><input id="adm-name" type="text" placeholder="Your full name" required /></div>' : '') +
+          '<div class="field"><label for="adm-email">Admin Email</label><input id="adm-email" type="email" placeholder="owner@example.com" required /></div>' +
+          '<div class="field"><label for="adm-pass">' + (isSetup ? 'Password (min 8 characters)' : 'Password') + '</label><input id="adm-pass" type="password" required /></div>' +
+          (isSetup ? '<div class="field"><label for="adm-pass2">Confirm Password</label><input id="adm-pass2" type="password" required /></div>' : '') +
+          (ui.adminAuthError ? '<div class="reject-box">' + esc(ui.adminAuthError) + '</div>' : '') +
+          '<button type="submit" class="btn btn-primary">' + (isSetup ? 'Create Admin Account &amp; Lock Slot' : 'Log In to Admin Panel') + '</button>' +
+        '</form>' +
+      '</div>' +
+    '</div></section>';
+  }
+
   function renderAdmin() {
+    if (!isAdminLoggedIn()) {
+      stopAdminRealtimePolling();
+      return renderAdminAuthCard();
+    }
+
     var bookings = getMergedAdminBookings();
     var enquiries = getMergedAdminEnquiries();
+    var prevRecords = getPreviousCustomersRecords();
     var blocked = getBlockedDates();
     var pending = bookings.filter(function (b) { return b.bookingStatus === 'Pending'; }).length;
     var confirmed = bookings.filter(function (b) { return b.bookingStatus === 'Confirmed'; }).length;
@@ -580,17 +821,23 @@
       : (ui.remoteSyncError
         ? ('Supabase error: ' + ui.remoteSyncError)
         : (ui.remoteLastSyncedAt
-          ? ('Live from Supabase (' + ui.remoteBookings.length + ' bookings, ' + ui.remoteEnquiries.length + ' enquiries) · Updated ' + ui.remoteLastSyncedAt.toLocaleTimeString('en-IN'))
-          : 'Ready to load live data from Supabase.'));
+          ? ('Real-time sync every 10s · ' + ui.remoteBookings.length + ' bookings, ' + ui.remoteEnquiries.length + ' enquiries · Updated ' + ui.remoteLastSyncedAt.toLocaleTimeString('en-IN'))
+          : 'Connecting to Supabase live feed...'));
 
     var syncPillClass = ui.remoteSyncError ? 'pill-danger' : (ui.remoteSyncing ? 'pill-warn' : 'pill-ok');
-    var syncPillLabel = ui.remoteSyncError ? 'Sync Error' : (ui.remoteSyncing ? 'Syncing...' : 'Live Sync');
+    var syncPillLabel = ui.remoteSyncError ? 'Sync Error' : (ui.remoteSyncing ? 'Syncing...' : 'Live · 10s');
 
+    var tabDefs = [
+      { id: 'overview', label: 'Overview' },
+      { id: 'bookings', label: 'Bookings (' + bookings.length + ')' },
+      { id: 'previous', label: 'Previous Customers Data (' + prevRecords.length + ')' },
+      { id: 'availability', label: 'Availability' },
+      { id: 'enquiries', label: 'Enquiries (' + enquiries.length + ')' }
+    ];
     var tabs = '<div class="admin-tabs">' +
-      ['overview', 'bookings', 'availability', 'enquiries'].map(function (t) {
-        var countLabel = t === 'bookings' ? ' (' + bookings.length + ')' : (t === 'enquiries' ? ' (' + enquiries.length + ')' : '');
-        return '<button type="button" class="' + (ui.adminTab === t ? 'active' : '') + '" data-admin-tab="' + t + '">' +
-          t.charAt(0).toUpperCase() + t.slice(1) + countLabel +
+      tabDefs.map(function (t) {
+        return '<button type="button" class="' + (ui.adminTab === t.id ? 'active' : '') + '" data-admin-tab="' + t.id + '">' +
+          esc(t.label) +
         '</button>';
       }).join('') +
     '</div>';
@@ -604,12 +851,12 @@
         '<div class="kpi-card"><div class="kpi-label">Verified Revenue</div><div class="kpi-value">' + formatInr(revenue) + '</div></div>' +
       '</div>' +
       '<div class="card"><div class="card-body stack">' +
-        '<div class="meta-row"><h3>Supabase Live Data</h3><span class="pill ' + syncPillClass + '">' + esc(syncPillLabel) + '</span></div>' +
+        '<div class="meta-row"><h3>Supabase Real-Time Data</h3><span class="pill ' + syncPillClass + '">' + esc(syncPillLabel) + '</span></div>' +
         '<div class="local-note">' + esc(syncStatusText) + '</div>' +
         '<div class="row">' +
           '<button type="button" class="btn btn-primary btn-sm" id="sync-supabase-btn"' + (ui.remoteSyncing ? ' disabled' : '') + '>' + (ui.remoteSyncing ? 'Refreshing...' : 'Refresh from Supabase') + '</button>' +
           '<button type="button" class="btn btn-outline btn-sm" id="export-csv-btn">Download Bookings CSV</button>' +
-          '<button type="button" class="btn btn-outline btn-sm" data-admin-tab="bookings">Manage Bookings</button>' +
+          '<button type="button" class="btn btn-outline btn-sm" data-admin-tab="previous">Previous Customers Data</button>' +
         '</div>' +
       '</div></div>';
     } else if (ui.adminTab === 'bookings') {
@@ -629,12 +876,60 @@
               '<div class="row">' +
                 '<button type="button" class="btn btn-primary btn-sm" data-adm-bk="' + esc(b.bookingCode || b.id) + '" data-adm-id="' + esc(b.id) + '" data-status="Confirmed" data-pay="' + esc(b.paymentStatus) + '">Confirm</button>' +
                 '<button type="button" class="btn btn-brass btn-sm" data-adm-bk="' + esc(b.bookingCode || b.id) + '" data-adm-id="' + esc(b.id) + '" data-status="Confirmed" data-pay="Verified">Verify Pay</button>' +
-                '<button type="button" class="btn btn-outline btn-sm" data-adm-bk="' + esc(b.bookingCode || b.id) + '" data-adm-id="' + esc(b.id) + '" data-status="Completed" data-pay="' + esc(b.paymentStatus) + '">Complete</button>' +
-                '<button type="button" class="btn btn-danger btn-sm" data-adm-bk="' + esc(b.bookingCode || b.id) + '" data-adm-id="' + esc(b.id) + '" data-status="Cancelled" data-pay="' + esc(b.paymentStatus) + '">Cancel</button>' +
+                '<button type="button" class="btn btn-outline btn-sm" data-adm-bk="' + esc(b.bookingCode || b.id) + '" data-adm-id="' + esc(b.id) + '" data-status="Completed" data-pay="Verified">Complete</button>' +
+                '<button type="button" class="btn btn-danger btn-sm" data-adm-bk="' + esc(b.bookingCode || b.id) + '" data-adm-id="' + esc(b.id) + '" data-status="Cancelled" data-pay="' + esc(b.paymentStatus) + '">Reject / Cancel</button>' +
               '</div>' +
             '</div></article>';
           }).join('') + '</div>'
         : '<div class="empty-state"><h3>No bookings yet</h3><p>Live bookings from Supabase and this browser will appear here.</p></div>';
+    } else if (ui.adminTab === 'previous') {
+      var otpRec = getPrevDataOtpRecord();
+      if (!ui.prevDataUnlocked) {
+        var needsOtp = !otpRec;
+        body = '<div class="auth-card stack" style="text-align:center;">' +
+          '<div class="lock-icon-circle" aria-hidden="true">🔒</div>' +
+          '<span class="pill pill-warn" style="margin:0 auto;">' + (needsOtp ? 'One-Time Password Setup' : 'Locked File') + '</span>' +
+          '<h3>previous customers data</h3>' +
+          '<p class="muted">' +
+            (needsOtp
+              ? 'Set a ONE-TIME password to protect this file. Once saved, it cannot be changed or reset. Only rejected and verified orders from the last 1 year are stored here.'
+              : 'Enter your one-time password to open &ldquo;previous customers data&rdquo; (last 1 year of rejected and verified orders).') +
+          '</p>' +
+          '<form id="' + (needsOtp ? 'prev-otp-setup-form' : 'prev-otp-unlock-form') + '" class="stack" style="text-align:left;" novalidate>' +
+            '<div class="field"><label for="prev-otp-pw">' + (needsOtp ? 'Set one-time password (min 8 chars)' : 'One-time password') + '</label><input id="prev-otp-pw" type="password" required /></div>' +
+            (needsOtp ? '<div class="field"><label for="prev-otp-pw2">Confirm one-time password</label><input id="prev-otp-pw2" type="password" required /></div>' : '') +
+            (ui.prevDataError ? '<div class="reject-box">' + esc(ui.prevDataError) + '</div>' : '') +
+            '<button type="submit" class="btn btn-primary">' + (needsOtp ? 'Set One-Time Password &amp; Open' : 'Unlock previous customers data') + '</button>' +
+          '</form>' +
+        '</div>';
+      } else {
+        var filteredPrev = prevRecords.filter(function (r) {
+          if (ui.prevDataFilter === 'Verified') return r.outcome.indexOf('Verified') === 0;
+          if (ui.prevDataFilter === 'Rejected') return r.outcome === 'Rejected';
+          return true;
+        });
+        body = '<div class="card"><div class="card-body stack">' +
+          '<div class="meta-row"><h3>previous customers data.csv</h3><button type="button" class="btn btn-outline btn-sm" id="lock-prev-data-btn">Lock File</button></div>' +
+          '<div class="local-note">Shows only the last 1 year (365 days) of rejected and verified orders. Older entries are excluded automatically.</div>' +
+          '<div class="meta-row">' +
+            '<div class="row">' +
+              ['All', 'Verified', 'Rejected'].map(function (f) {
+                return '<button type="button" class="chip ' + (ui.prevDataFilter === f ? 'active' : '') + '" data-prev-filter="' + f + '">' + f + '</button>';
+              }).join('') +
+            '</div>' +
+            '<button type="button" class="btn btn-primary btn-sm" id="export-prev-csv-btn">Download previous customers data.csv</button>' +
+          '</div>' +
+        '</div></div>' +
+        (filteredPrev.length
+          ? '<div class="stack">' + filteredPrev.map(function (r) {
+              return '<article class="card"><div class="card-body stack">' +
+                '<div class="meta-row"><strong>' + esc(r.bookingCode) + '</strong><span class="pill ' + (r.outcome === 'Rejected' ? 'pill-danger' : 'pill-ok') + '">' + esc(r.outcome) + '</span></div>' +
+                '<p>' + esc(r.guestName) + ' · ' + esc(r.guestPhone || r.guestEmail) + '</p>' +
+                '<p class="muted">' + esc(r.roomName) + ' · ' + esc(formatDisplayDate(r.checkIn)) + ' → ' + esc(formatDisplayDate(r.checkOut)) + ' · ' + formatInr(r.totalAmount) + '</p>' +
+              '</div></article>';
+            }).join('') + '</div>'
+          : '<div class="empty-state"><h3>No records in the last 1 year</h3><p>Rejected and verified orders appear here automatically.</p></div>');
+      }
     } else if (ui.adminTab === 'availability') {
       body = '<div class="card"><form class="card-body stack" id="block-date-form">' +
         '<h3>Block a Date</h3>' +
@@ -670,7 +965,10 @@
 
     return '<section class="section"><div class="container stack">' +
       '<div class="meta-row"><div><span class="eyebrow">Management</span><h2>Owner Admin Panel</h2></div>' +
-      '<button type="button" class="btn btn-outline btn-sm" id="sync-supabase-header-btn"' + (ui.remoteSyncing ? ' disabled' : '') + '>' + (ui.remoteSyncing ? 'Syncing...' : 'Refresh Data') + '</button></div>' +
+      '<div class="row">' +
+        '<button type="button" class="btn btn-outline btn-sm" id="sync-supabase-header-btn"' + (ui.remoteSyncing ? ' disabled' : '') + '>' + (ui.remoteSyncing ? 'Syncing...' : 'Refresh Data') + '</button>' +
+        '<button type="button" class="btn btn-danger btn-sm" id="admin-logout-btn">Log Out</button>' +
+      '</div></div>' +
       tabs + body +
     '</div></section>';
   }
@@ -1088,10 +1386,128 @@
     var csvBtn = document.getElementById('export-csv-btn');
     if (csvBtn) csvBtn.addEventListener('click', exportBookingsCsv);
 
+    var prevCsvBtn = document.getElementById('export-prev-csv-btn');
+    if (prevCsvBtn) prevCsvBtn.addEventListener('click', exportPreviousCustomersCsv);
+
+    var lockPrevBtn = document.getElementById('lock-prev-data-btn');
+    if (lockPrevBtn) lockPrevBtn.addEventListener('click', function () {
+      ui.prevDataUnlocked = false;
+      ui.prevDataError = null;
+      render();
+    });
+
+    var logoutBtn = document.getElementById('admin-logout-btn');
+    if (logoutBtn) logoutBtn.addEventListener('click', function () {
+      setAdminSession(false);
+      ui.prevDataUnlocked = false;
+      ui.adminAuthError = null;
+      stopAdminRealtimePolling();
+      toast('Logged out of Admin Panel.');
+      render();
+    });
+
     var syncBtn = document.getElementById('sync-supabase-btn');
     if (syncBtn) syncBtn.addEventListener('click', function () { syncAdminSupabaseData(false); });
     var syncHdrBtn = document.getElementById('sync-supabase-header-btn');
     if (syncHdrBtn) syncHdrBtn.addEventListener('click', function () { syncAdminSupabaseData(false); });
+
+    var setupForm = document.getElementById('admin-setup-form');
+    if (setupForm) {
+      setupForm.addEventListener('submit', function (e) {
+        e.preventDefault();
+        if (getAdminSlot()) {
+          ui.adminAuthError = 'Admin slot is already filled. No other admin account can be created.';
+          render();
+          return;
+        }
+        var name = (document.getElementById('adm-name').value || '').trim();
+        var email = (document.getElementById('adm-email').value || '').trim().toLowerCase();
+        var pass = document.getElementById('adm-pass').value || '';
+        var pass2 = document.getElementById('adm-pass2').value || '';
+        if (name.length < 2) { ui.adminAuthError = 'Please enter your full name.'; render(); return; }
+        if (!email || email.indexOf('@') < 0) { ui.adminAuthError = 'Please enter a valid email address.'; render(); return; }
+        if (pass.length < 8) { ui.adminAuthError = 'Password must be at least 8 characters.'; render(); return; }
+        if (pass !== pass2) { ui.adminAuthError = 'Passwords do not match.'; render(); return; }
+        var salt = randomSaltB64();
+        hashPassword(salt, pass).then(function (hash) {
+          writeJson(KEYS.adminSlot, { name: name, email: email, salt: salt, hash: hash });
+          ui.adminAuthError = null;
+          setAdminSession(true);
+          toast('Admin account created. Single admin slot is now locked.');
+          render();
+          syncAdminSupabaseData(true);
+          startAdminRealtimePolling();
+        });
+      });
+    }
+
+    var loginForm = document.getElementById('admin-login-form');
+    if (loginForm) {
+      loginForm.addEventListener('submit', function (e) {
+        e.preventDefault();
+        var slot = getAdminSlot();
+        if (!slot) { ui.adminAuthError = 'Create the single admin account first.'; render(); return; }
+        var email = (document.getElementById('adm-email').value || '').trim().toLowerCase();
+        var pass = document.getElementById('adm-pass').value || '';
+        hashPassword(slot.salt, pass).then(function (hash) {
+          if (email === slot.email && hash === slot.hash) {
+            ui.adminAuthError = null;
+            setAdminSession(true);
+            toast('Logged in to Owner Admin Panel.');
+            render();
+            syncAdminSupabaseData(true);
+            startAdminRealtimePolling();
+          } else {
+            ui.adminAuthError = 'Email or password is incorrect.';
+            render();
+          }
+        });
+      });
+    }
+
+    var otpSetupForm = document.getElementById('prev-otp-setup-form');
+    if (otpSetupForm) {
+      otpSetupForm.addEventListener('submit', function (e) {
+        e.preventDefault();
+        if (getPrevDataOtpRecord()) {
+          ui.prevDataError = 'One-time password is already set and cannot be changed.';
+          render();
+          return;
+        }
+        var pw = document.getElementById('prev-otp-pw').value || '';
+        var pw2 = document.getElementById('prev-otp-pw2').value || '';
+        if (pw.length < 8) { ui.prevDataError = 'Password must be at least 8 characters.'; render(); return; }
+        if (pw !== pw2) { ui.prevDataError = 'Passwords do not match.'; render(); return; }
+        var salt = randomSaltB64();
+        hashPassword(salt, pw).then(function (hash) {
+          writeJson(KEYS.prevDataOtp, { salt: salt, hash: hash });
+          ui.prevDataError = null;
+          ui.prevDataUnlocked = true;
+          toast('One-time password saved for previous customers data.');
+          render();
+        });
+      });
+    }
+
+    var otpUnlockForm = document.getElementById('prev-otp-unlock-form');
+    if (otpUnlockForm) {
+      otpUnlockForm.addEventListener('submit', function (e) {
+        e.preventDefault();
+        var rec = getPrevDataOtpRecord();
+        if (!rec) { ui.prevDataError = 'Set the one-time password first.'; render(); return; }
+        var pw = document.getElementById('prev-otp-pw').value || '';
+        hashPassword(rec.salt, pw).then(function (hash) {
+          if (hash === rec.hash) {
+            ui.prevDataError = null;
+            ui.prevDataUnlocked = true;
+            render();
+          } else {
+            ui.prevDataError = 'Incorrect password for previous customers data.';
+            render();
+          }
+        });
+      });
+    }
   }
 
   function render() {
@@ -1128,6 +1544,8 @@
     if (lbBtn) { openLightbox(lbBtn.getAttribute('data-lightbox')); return; }
     var admTab = e.target.closest('[data-admin-tab]');
     if (admTab) { ui.adminTab = admTab.getAttribute('data-admin-tab'); render(); return; }
+    var prevFilter = e.target.closest('[data-prev-filter]');
+    if (prevFilter) { ui.prevDataFilter = prevFilter.getAttribute('data-prev-filter'); render(); return; }
     var printBtn = e.target.closest('[data-print-booking]');
     if (printBtn) { printReceipt(printBtn.getAttribute('data-print-booking')); return; }
     var cancelBtn = e.target.closest('[data-cancel-booking]');
@@ -1195,8 +1613,11 @@
       ui.bookingOverlay = null;
       renderFullScreenBookingOverlay();
       render();
-      if (ui.route === 'admin') {
+      if (ui.route === 'admin' && isAdminLoggedIn()) {
         syncAdminSupabaseData(true);
+        startAdminRealtimePolling();
+      } else {
+        stopAdminRealtimePolling();
       }
     }
   });
@@ -1223,11 +1644,15 @@
         toggle.setAttribute('aria-expanded', open ? 'true' : 'false');
       });
     }
+    var aiFab = document.getElementById('hotel-ai-fab');
+    if (aiFab) aiFab.addEventListener('click', openHotelAiModal);
+    updateFooterAdminLabel();
     var initial = (window.location.hash || '#home').slice(1);
     ui.route = VALID_ROUTES.indexOf(initial) >= 0 ? initial : 'home';
     render();
-    if (ui.route === 'admin') {
+    if (ui.route === 'admin' && isAdminLoggedIn()) {
       syncAdminSupabaseData(true);
+      startAdminRealtimePolling();
     }
   });
 })();

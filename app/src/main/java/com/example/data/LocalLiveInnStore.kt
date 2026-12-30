@@ -193,8 +193,9 @@ class LocalLiveInnStore(context: Context) {
         outcome: String,
         paymentStatus: String,
         rejectionReason: String,
+        archivedAtMillis: Long = System.currentTimeMillis(),
     ) {
-        val now = System.currentTimeMillis()
+        val now = if (archivedAtMillis > 0L) archivedAtMillis else System.currentTimeMillis()
         val displayTime = SimpleDateFormat("dd MMM yyyy, hh:mm a", Locale.ROOT).format(Date(now))
         val record = PreviousCustomerRecord(
             id = "prev_${bookingCode.ifBlank { UUID.randomUUID().toString().take(10) }}",
@@ -216,7 +217,7 @@ class LocalLiveInnStore(context: Context) {
         )
         val filtered = filterLastOneYear(_previousCustomersData.value)
             .filterNot { it.bookingCode == record.bookingCode && it.bookingCode.isNotBlank() }
-        _previousCustomersData.value = listOf(record) + filtered
+        _previousCustomersData.value = filterLastOneYear(listOf(record) + filtered)
         writePreviousCustomersCsvFile()
     }
 
@@ -430,6 +431,36 @@ class LocalLiveInnStore(context: Context) {
             }
         }
         _customers.value = customerMap.values.toList()
+
+        // Also record Verified, Completed, and Rejected Supabase bookings into 1-year previous customers data
+        remoteBookings.forEach { rb ->
+            val outcome = when {
+                rb.bookingStatus.equals("Rejected", ignoreCase = true) ||
+                    rb.bookingStatus.equals("Cancelled", ignoreCase = true) -> "Rejected"
+                rb.bookingStatus.equals("Completed", ignoreCase = true) -> "Verified & Checked Out"
+                rb.paymentStatus.equals("Verified", ignoreCase = true) -> "Verified"
+                else -> null
+            }
+            if (outcome != null && rb.bookingCode.isNotBlank()) {
+                val existingLocal = _bookings.value.firstOrNull { it.bookingCode == rb.bookingCode }
+                upsertPreviousCustomerRecord(
+                    bookingCode = rb.bookingCode,
+                    guestName = rb.guestName,
+                    guestEmail = rb.guestEmail,
+                    guestPhone = rb.guestPhone,
+                    roomName = rb.roomName,
+                    checkIn = rb.checkIn,
+                    checkOut = rb.checkOut,
+                    nights = rb.nights,
+                    guestCount = rb.guestCount,
+                    totalAmount = rb.totalAmount,
+                    outcome = outcome,
+                    paymentStatus = rb.paymentStatus,
+                    rejectionReason = existingLocal?.rejectionReason.orEmpty(),
+                    archivedAtMillis = rb.createdAt.takeIf { it > 0L } ?: System.currentTimeMillis(),
+                )
+            }
+        }
 
         persist()
     }

@@ -925,7 +925,7 @@ fun AdminScreen(
                                             title = "previous customers data.csv",
                                         )
                                     },
-                                    onLock = null,
+                                    onLock = onLockPreviousData,
                                 )
                             }
                             if (filteredPrevious.isEmpty()) {
