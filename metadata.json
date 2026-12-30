@@ -1,0 +1,6 @@
+{
+  "name": "Live Inn Stay",
+  "description": "Hospitality booking app for Live Inn Stay B&B in Dehradun, Uttarakhand, featuring room discovery, reservations, WhatsApp enquiries, guest reviews, and an admin management dashboard.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

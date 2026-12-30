@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="supabase_url" translatable="false">https://cdhltybodaraquefwwgs.supabase.co</string>
+    <string name="supabase_publishable_key" translatable="false">sb_publishable_OcmmgNPtpksyz8jcxekleA_UcQyFaob</string>
+</resources>
